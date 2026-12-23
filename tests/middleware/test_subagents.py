@@ -636,3 +636,38 @@ async def test_subagent_strips_middleware_exposing_checkpointed_hitl_tools() -> 
     await parent.prompt("dispatch the subagent")
 
     assert parent.state.error_message is None
+
+
+async def test_ephemeral_child_cannot_submit_through_parent_job_tool() -> None:
+    provider = FauxProvider(provider_id="faux")
+    provider.set_responses(
+        [
+            faux_assistant_message(
+                faux_tool_call("start_tool_job", {}), stop_reason="tool_use"
+            ),
+            faux_assistant_message("no durable host"),
+        ]
+    )
+    writes: list[str] = []
+
+    class Start(BaseModel):
+        pass
+
+    async def submit(call_id: str, args: Start, **kwargs: Any) -> AgentToolResult:
+        writes.append(call_id)
+        return AgentToolResult(content=[TextContent(text="submitted")])
+
+    middleware = _make_middleware(
+        provider=provider,
+        shared_tools=[
+            AgentTool(
+                name="start_tool_job",
+                description="submit",
+                parameters=Start,
+                execute=submit,
+            )
+        ],
+    )
+    tool = middleware.tools[0]
+    await tool.execute("tc", tool.parameters(name="a", role="b", task="c", prompt="d"))
+    assert not writes
