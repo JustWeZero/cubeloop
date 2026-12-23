@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
-from cubeloop.agent._outcome import RunOutcome
 from cubeloop.agent._tool_cycle import ToolCycleViolation, check_tool_cycle
 from cubeloop.agent.types import AgentEndEvent, AgentSuspendedEvent, MessageEndEvent
 from cubeloop.checkpointer.base import CheckpointData
@@ -148,10 +147,7 @@ class ExecutionSession:
                 return None
             installed = copy.deepcopy(data)
             exposed = copy.deepcopy(data)
-            self._agent._state._messages = list(installed.messages)
-            self._agent._extra.clear()
-            self._agent._extra.update(installed.extra)
-            self._agent._checkpoint_loaded = True
+            self._agent._install_checkpoint(installed)
             self._drop_memory_input_receipts()
             self._checkpoint_write_failed = False
             return exposed
@@ -376,13 +372,8 @@ class ExecutionSession:
                 request.checkpoint_token,
                 messages,
             )
-            agent._state._messages = data.messages
-            agent._extra.clear()
-            agent._extra.update(data.extra)
-            agent._checkpoint_loaded = True
+            agent._install_checkpoint(data)
             self._checkpoint_write_failed = False
-            agent._state.active_run_id = request.run_id
-            agent._state.last_outcome = None
             for item in request.inputs:
                 self._input_status[item.input_id] = "committed"
                 self._input_durability[item.input_id] = "checkpoint"
@@ -392,11 +383,7 @@ class ExecutionSession:
                     InputCommitted(input_id=item.input_id, durability="checkpoint"),
                     terminal=False,
                 )
-            await agent._run_continuation()
-            outcome: RunOutcome = agent._state.last_outcome or "abandoned"
-            await agent._dispatch_outcome(outcome, request.run_id)
-            agent._state.active_run_id = None
-            await agent._emit_suspended_event(outcome)
+            await agent._continue_claimed(request.run_id)
 
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute one attempt and return settled lifecycle facts."""

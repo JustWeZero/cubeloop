@@ -15,7 +15,7 @@ from cubeloop.agent.loop import (
     run_agent_loop_continue,
     run_agent_loop_resume,
 )
-from cubeloop.checkpointer.base import Checkpointer
+from cubeloop.checkpointer.base import CheckpointData, Checkpointer
 from cubeloop.checkpointer.exceptions import CompletionMarkerFailedError
 from cubeloop.hitl import HitlError, HitlRequest
 from cubeloop.hitl.channel import HitlChannel
@@ -760,48 +760,58 @@ class Agent(Generic[TMessage]):
             )
         self._validate_hitl_bindings(run_id, caller="resume")
         effective_run_id = run_id or uuid.uuid4().hex
+        async with self._run_lock:
+            if self._state.is_streaming:  # pragma: no cover — defensive re-check
+                raise RuntimeError(
+                    "Agent is already processing. "
+                    "Wait for completion before continuing."
+                )
+
+            if not self._state._messages:
+                raise RuntimeError("No messages to continue from")
+
+            last = self._state._messages[-1]
+            # Validate preconditions BEFORE claim_run so a precondition
+            # failure does not leave a claimed run dangling on the
+            # checkpointer.
+            if isinstance(last, AssistantMessage) and not (
+                self._steering_queue.has_items() or self._follow_up_queue.has_items()
+            ):
+                raise RuntimeError("Cannot continue from message role: assistant")
+
+            # Claim + stamp under the lock (same invariants as prompt()):
+            # without this, messages emitted by the resumed turn would
+            # land with run_id=None and fork queries (which treat NULL
+            # as legacy / always-copy) would happily copy them into a
+            # later fork even if this resumed work is still in flight or
+            # later abandoned.
+            if self._run_aware and self.thread_id is not None:
+                assert self.checkpointer is not None  # narrowed by _run_aware
+                await self.checkpointer.claim_run(self.thread_id, effective_run_id)
+            await self._continue_claimed(effective_run_id)
+            return effective_run_id
+
+    def _install_checkpoint(self, data: CheckpointData) -> None:
+        self._state._messages = list(data.messages)
+        self._extra.clear()
+        self._extra.update(data.extra)
+        self._checkpoint_loaded = True
+
+    async def _continue_claimed(self, run_id: str) -> None:
+        """Resume a claimed run while holding the run lock."""
+        self._state.active_run_id = run_id
+        self._state.last_outcome = None
+        last = self._state._messages[-1]
         try:
-            async with self._run_lock:
-                if self._state.is_streaming:  # pragma: no cover — defensive re-check
-                    raise RuntimeError(
-                        "Agent is already processing. "
-                        "Wait for completion before continuing."
-                    )
-
-                if not self._state._messages:
-                    raise RuntimeError("No messages to continue from")
-
-                last = self._state._messages[-1]
-                # Validate preconditions BEFORE claim_run so a precondition
-                # failure does not leave a claimed run dangling on the
-                # checkpointer.
-                if isinstance(last, AssistantMessage) and not (
-                    self._steering_queue.has_items()
-                    or self._follow_up_queue.has_items()
-                ):
-                    raise RuntimeError("Cannot continue from message role: assistant")
-
-                # Claim + stamp under the lock (same invariants as prompt()):
-                # without this, messages emitted by the resumed turn would
-                # land with run_id=None and fork queries (which treat NULL
-                # as legacy / always-copy) would happily copy them into a
-                # later fork even if this resumed work is still in flight or
-                # later abandoned.
-                if self._run_aware and self.thread_id is not None:
-                    assert self.checkpointer is not None  # narrowed by _run_aware
-                    await self.checkpointer.claim_run(self.thread_id, effective_run_id)
-                self._state.active_run_id = effective_run_id
-                self._state.last_outcome = None
-
-                if isinstance(last, AssistantMessage):
-                    steering = self._steering_queue.drain()
-                    if steering:
-                        await self._run_prompt(steering)
-                    else:
-                        follow_ups = self._follow_up_queue.drain()
-                        await self._run_prompt(follow_ups)
+            if isinstance(last, AssistantMessage):
+                steering = self._steering_queue.drain()
+                if steering:
+                    await self._run_prompt(steering)
                 else:
-                    await self._run_continuation()
+                    follow_ups = self._follow_up_queue.drain()
+                    await self._run_prompt(follow_ups)
+            else:
+                await self._run_continuation()
         except BaseException:
             # Spec §3.7 parity: leave active_run_id SET on failure so callers
             # can observe which run failed.
@@ -809,10 +819,9 @@ class Agent(Generic[TMessage]):
             raise
         else:
             outcome: RunOutcome = self._state.last_outcome or "abandoned"
-            await self._dispatch_outcome(outcome, effective_run_id)
+            await self._dispatch_outcome(outcome, run_id)
             self._state.active_run_id = None
             await self._emit_suspended_event(outcome)
-            return effective_run_id
 
     def _build_stream_options(self, signal: asyncio.Event) -> StreamOptions:
         return StreamOptions(
