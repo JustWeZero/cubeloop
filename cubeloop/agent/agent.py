@@ -134,7 +134,7 @@ class _MessageQueue:
         kept = [
             m
             for m in self._messages
-            if getattr(m, "metadata", {}).get("steer_id") != steer_id
+            if m.metadata.get("steer_id", m.metadata.get("input_id")) != steer_id
         ]
         removed = len(kept) != len(self._messages)
         self._messages = kept
@@ -907,6 +907,9 @@ class Agent(Generic[TMessage]):
             turn_execution_context=self.session._resume_turn_context,
             on_turn_context=self.session._capture_turn_context,
             set_input_admission=self.session._set_input_admission,
+            suspend_at_boundary=self.session._suspend_at_boundary
+            if self.session.on_boundary
+            else None,
         )
 
     async def detach(self) -> None:

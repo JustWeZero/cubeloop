@@ -65,6 +65,9 @@ class AgentContext:
     turn_execution_context: Any = None
     on_turn_context: Callable[[Any], Any] | None = None
     set_input_admission: Callable[[bool], None] | None = None
+    suspend_at_boundary: (
+        Callable[[AssistantMessage, list[ToolResultMessage]], Awaitable[bool]] | None
+    ) = None
 
 
 # --- Hook context types ---

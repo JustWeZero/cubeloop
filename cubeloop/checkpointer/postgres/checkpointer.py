@@ -7,6 +7,8 @@ msgpack payload encoding. Schema version verified on context entry.
 from __future__ import annotations
 
 import json
+import secrets
+from dataclasses import asdict
 from collections.abc import Iterable
 from typing import Any
 
@@ -17,6 +19,7 @@ from pydantic import TypeAdapter
 from cubeloop.checkpointer.base import CheckpointData
 from cubeloop.checkpointer.exceptions import (
     CheckpointCorruptionError,
+    CheckpointerError,
     RunAlreadyClaimedError,
     RunAlreadyCompletedError,
     RunNotClaimedError,
@@ -36,7 +39,10 @@ from cubeloop.providers.base import (
     ToolResultMessage,
     UserMessage,
 )
+from cubeloop.session.types import HostWait
 from cubeloop.types import JsonObject, StructuredValue
+
+_WAIT_KEY = "__cubeloop_host_wait"
 
 _STRUCTURED_VALUE_ADAPTER: TypeAdapter[Any] = TypeAdapter(StructuredValue)
 
@@ -197,16 +203,18 @@ class PostgresCheckpointer:
     async def load(self, thread_id: str) -> CheckpointData | None:
         assert self._pool is not None
         async with self._pool.acquire() as conn:
-            msg_rows = await conn.fetch(
-                "SELECT seq, role, metadata, payload FROM cubepi_messages "
-                "WHERE thread_id = $1 ORDER BY seq",
-                thread_id,
-            )
-            extra_row = await conn.fetchrow(
-                "SELECT extra, parent_thread_id FROM cubepi_threads "
-                "WHERE thread_id = $1",
-                thread_id,
-            )
+            return await self._load(conn, thread_id)
+
+    async def _load(self, conn: Any, thread_id: str) -> CheckpointData | None:
+        msg_rows = await conn.fetch(
+            "SELECT seq, role, metadata, payload FROM cubepi_messages "
+            "WHERE thread_id = $1 ORDER BY seq",
+            thread_id,
+        )
+        extra_row = await conn.fetchrow(
+            "SELECT extra, parent_thread_id FROM cubepi_threads WHERE thread_id = $1",
+            thread_id,
+        )
 
         if not msg_rows and extra_row is None:
             return None
@@ -225,9 +233,19 @@ class PostgresCheckpointer:
         else:
             extra = {}
 
+        extra.pop(_WAIT_KEY, None)
         return CheckpointData(
             messages=messages, extra=extra, parent_thread_id=parent_thread_id
         )
+
+    async def _reject_waiting_thread(self, conn: Any, thread_id: str) -> None:
+        # Hold the same advisory lock as save_host_wait until the write commits.
+        if await conn.fetchval(
+            "SELECT extra ? $2 FROM cubepi_threads WHERE thread_id = $1",
+            thread_id,
+            _WAIT_KEY,
+        ):
+            raise RunAlreadyClaimedError(f"thread={thread_id} has an active host wait")
 
     async def append(self, thread_id: str, messages: list[Message]) -> None:
         if not messages:
@@ -243,6 +261,7 @@ class PostgresCheckpointer:
                     "SELECT pg_advisory_xact_lock(hashtext($1))",
                     thread_id,
                 )
+                await self._reject_waiting_thread(conn, thread_id)
                 # Lazy thread row creation
                 await conn.execute(
                     "INSERT INTO cubepi_threads (thread_id) "
@@ -272,28 +291,138 @@ class PostgresCheckpointer:
                     or 0
                 )
 
-                rows = []
-                for i, m in enumerate(messages):
-                    seq = last_seq + i + 1
-                    payload = msgpack.packb(
-                        m.model_dump(mode="json"), use_bin_type=True
-                    )
-                    rows.append(
-                        (
-                            thread_id,
-                            seq,
-                            _role_of(m),
-                            json.dumps(m.metadata),
-                            payload,
-                            getattr(m, "run_id", None),
-                        )
-                    )
-                await conn.executemany(
-                    "INSERT INTO cubepi_messages "
-                    "(thread_id, seq, role, metadata, payload, run_id) "
-                    "VALUES ($1, $2, $3, $4, $5, $6)",
-                    rows,
+                await self._insert_messages(conn, thread_id, last_seq, messages)
+
+    async def _insert_messages(
+        self, conn: Any, thread_id: str, last_seq: int, messages: list[Message]
+    ) -> None:
+        rows = []
+        for i, m in enumerate(messages):
+            seq = last_seq + i + 1
+            payload = msgpack.packb(m.model_dump(mode="json"), use_bin_type=True)
+            rows.append(
+                (
+                    thread_id,
+                    seq,
+                    _role_of(m),
+                    json.dumps(m.metadata),
+                    payload,
+                    getattr(m, "run_id", None),
                 )
+            )
+        await conn.executemany(
+            "INSERT INTO cubepi_messages "
+            "(thread_id, seq, role, metadata, payload, run_id) "
+            "VALUES ($1, $2, $3, $4, $5, $6)",
+            rows,
+        )
+
+    async def _lock_boundary(self, conn: Any, thread_id: str, run_id: str) -> int:
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))", thread_id)
+        seq = await conn.fetchval(
+            "SELECT m.seq FROM cubepi_threads t "
+            "JOIN cubepi_runs r USING (thread_id) "
+            "JOIN cubepi_messages m ON m.thread_id = r.thread_id AND m.run_id = r.run_id "
+            "WHERE t.thread_id = $1 AND r.run_id = $2 AND r.completed_at IS NULL "
+            "AND t.pending_request IS NULL AND m.seq = "
+            "(SELECT max(seq) FROM cubepi_messages WHERE thread_id = $1) "
+            "FOR UPDATE OF t",
+            thread_id,
+            run_id,
+        )
+        if seq is None:
+            raise CheckpointerError("no active run at this thread boundary")
+        return int(seq)
+
+    async def save_host_wait(
+        self, thread_id: str, run_id: str, kind: str, extra: JsonObject
+    ) -> HostWait:
+        """Persist a single wait and extra under the thread's append lock."""
+        if _WAIT_KEY in extra or not kind:
+            raise ValueError("invalid host wait")
+        assert self._pool is not None
+        async with self._pool.acquire() as conn, conn.transaction():
+            seq = await self._lock_boundary(conn, thread_id, run_id)
+            # Every resume appends at least one input, so seq strictly increases.
+            wait = HostWait(kind, seq, secrets.token_urlsafe(32), seq)
+            marker = {"run_id": run_id, **asdict(wait)}
+            saved = await conn.fetchval(
+                "UPDATE cubepi_threads SET extra = extra || $2::jsonb, updated_at = now() "
+                "WHERE thread_id = $1 AND NOT (extra ? $3) RETURNING true",
+                thread_id,
+                json.dumps({**extra, _WAIT_KEY: marker}),
+                _WAIT_KEY,
+            )
+            if not saved:
+                raise CheckpointerError("thread already has a host wait")
+            return wait
+
+    async def load_host_wait(self, thread_id: str, run_id: str) -> HostWait | None:
+        assert self._pool is not None
+        async with self._pool.acquire() as conn:
+            raw = await conn.fetchval(
+                "SELECT extra -> $3::text FROM cubepi_threads t "
+                "JOIN cubepi_runs r USING (thread_id) "
+                "WHERE thread_id = $1 AND r.run_id = $2 AND r.completed_at IS NULL "
+                "AND extra -> $3::text ->> 'run_id' = $2",
+                thread_id,
+                run_id,
+                _WAIT_KEY,
+            )
+        if raw is None:
+            return None
+        marker = json.loads(raw)
+        marker.pop("run_id")
+        return HostWait(**marker)
+
+    async def resume_host_wait(
+        self,
+        thread_id: str,
+        run_id: str,
+        wait_version: int,
+        checkpoint_token: str,
+        messages: list[Message],
+    ) -> CheckpointData:
+        """Consume exactly one wait and append its inputs in the same transaction."""
+        if not messages or any(
+            m.run_id != run_id or not isinstance(m, UserMessage) for m in messages
+        ):
+            raise ValueError("invalid resume messages")
+        ids = [m.metadata.get("input_id") for m in messages]
+        if not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError("resume requires distinct input IDs")
+        assert self._pool is not None
+        async with self._pool.acquire() as conn, conn.transaction():
+            seq = await self._lock_boundary(conn, thread_id, run_id)
+            consumed = await conn.fetchval(
+                "UPDATE cubepi_threads SET extra = extra - $2::text, updated_at = now() "
+                "WHERE thread_id = $1 AND extra -> $2::text @> $3::jsonb "
+                "RETURNING true",
+                thread_id,
+                _WAIT_KEY,
+                json.dumps(
+                    {
+                        "run_id": run_id,
+                        "wait_version": wait_version,
+                        "checkpoint_token": checkpoint_token,
+                        "boundary_seq": seq,
+                    }
+                ),
+            )
+            if not consumed:
+                raise CheckpointerError("stale or unknown host wait")
+            data = await self._load(conn, thread_id)
+            assert data is not None
+            prior = {
+                m.metadata["input_id"]
+                for m in data.messages
+                if m.run_id == run_id and isinstance(m.metadata.get("input_id"), str)
+            }
+            if prior.intersection(ids):
+                raise CheckpointerError("input already committed")
+            await self._insert_messages(conn, thread_id, seq, messages)
+            data.messages.extend(messages)
+            return data
 
     async def claim_run(self, thread_id: str, run_id: str) -> None:
         assert self._pool is not None
@@ -309,6 +438,7 @@ class PostgresCheckpointer:
                     "VALUES ($1) ON CONFLICT (thread_id) DO NOTHING",
                     thread_id,
                 )
+                await self._reject_waiting_thread(conn, thread_id)
                 # Pre-check under the advisory lock so a duplicate doesn't
                 # raise UniqueViolation (which would abort the txn before
                 # we could distinguish in-flight vs completed).
@@ -352,6 +482,14 @@ class PostgresCheckpointer:
                     )
                 if row["completed_at"] is not None:
                     return  # idempotent success
+                # A host can explicitly close a cancelled wait without resuming it.
+                await conn.execute(
+                    "UPDATE cubepi_threads SET extra = extra - $2::text, updated_at = now() "
+                    "WHERE thread_id = $1 AND extra -> $2::text ->> 'run_id' = $3",
+                    thread_id,
+                    _WAIT_KEY,
+                    run_id,
+                )
                 next_seq = await conn.fetchval(
                     "SELECT COALESCE(MAX(completion_seq), 0) + 1 "
                     "FROM cubepi_runs WHERE thread_id = $1 "
@@ -477,6 +615,7 @@ class PostgresCheckpointer:
                     base_extra = json.loads(raw_extra)
                 else:
                     base_extra = dict(raw_extra) if raw_extra else {}
+                base_extra.pop(_WAIT_KEY, None)
                 if metadata is not None:
                     base_extra["fork"] = json.loads(json.dumps(metadata))
                 # INSERT destination threads row first to satisfy the
@@ -524,6 +663,8 @@ class PostgresCheckpointer:
                 )
 
     async def save_extra(self, thread_id: str, extra: JsonObject) -> None:
+        if _WAIT_KEY in extra:
+            raise ValueError("reserved host wait key")
         assert self._pool is not None
         async with self._pool.acquire() as conn:
             await conn.execute(
@@ -569,6 +710,10 @@ class PostgresCheckpointer:
                         thread_id,
                     )
                 else:
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext($1))", thread_id
+                    )
+                    await self._reject_waiting_thread(conn, thread_id)
                     payload = request.model_dump_json()
                     await conn.execute(
                         "UPDATE cubepi_threads "

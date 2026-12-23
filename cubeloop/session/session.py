@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
 
+from cubeloop.agent._outcome import RunOutcome
 from cubeloop.agent._tool_cycle import ToolCycleViolation, check_tool_cycle
 from cubeloop.agent.types import AgentEndEvent, AgentSuspendedEvent, MessageEndEvent
 from cubeloop.checkpointer.base import CheckpointData
@@ -26,6 +27,9 @@ from cubeloop.session.input import (
     InputStatus,
 )
 from cubeloop.session.types import (
+    ExecutionBoundary,
+    HostWait,
+    ResumeExecutionRequest,
     ContinueExecutionRequest,
     DeliveryError,
     ExecutionBusy,
@@ -40,7 +44,7 @@ from cubeloop.types import JsonObject
 
 if TYPE_CHECKING:
     from cubeloop.agent.agent import Agent
-    from cubeloop.providers.base import Message
+    from cubeloop.providers.base import AssistantMessage, Message, ToolResultMessage
     from cubeloop.session.turn_execution_context import TurnExecutionContext
 
 
@@ -98,6 +102,13 @@ class ExecutionSession:
         self._resume_turn_context: TurnExecutionContext | None = None
         self._suspended_turn_context: TurnExecutionContext | None = None
         self._pending_request: HitlRequest | None = None
+        self._host_wait: HostWait | None = None
+        self.on_boundary: (
+            Callable[
+                [ExecutionBoundary], Awaitable[str | tuple[InputEnvelope, ...] | None]
+            ]
+            | None
+        ) = None
 
     @property
     def active_attempt_id(self) -> str | None:
@@ -227,14 +238,7 @@ class ExecutionSession:
             del self._input_status[terminal_id]
             self._input_durability.pop(terminal_id, None)
 
-        message = envelope.message.model_copy(deep=True)
-        metadata = dict(message.metadata)
-        metadata["input_id"] = envelope.input_id
-        metadata["input_mode"] = envelope.mode
-        metadata["steer_id"] = envelope.input_id
-        message = message.model_copy(
-            update={"metadata": metadata, "run_id": self._active_run_id}
-        )
+        message = envelope.to_message(self._active_run_id)
         if envelope.mode == "steer":
             self._agent.steer(message)
         else:
@@ -296,6 +300,104 @@ class ExecutionSession:
             committed.append(input_id)
         return committed
 
+    async def _suspend_at_boundary(
+        self, message: AssistantMessage, results: list[ToolResultMessage]
+    ) -> bool:
+        if self.on_boundary is None or self._cancel_requested:
+            return False
+        assert self._active_run_id is not None and self._active_attempt_id is not None
+        boundary = ExecutionBoundary(
+            self._active_run_id,
+            self._active_attempt_id,
+            "tools" if results else "final",
+            message.model_copy(deep=True),
+            tuple(m.model_copy(deep=True) for m in results),
+        )
+        decision = await self.on_boundary(boundary)
+        if self._cancel_requested or decision is None:
+            return False
+        if not isinstance(decision, str):
+            for item in decision:
+                if self.submit_input(item).status == "closed":
+                    raise RuntimeError("boundary input rejected")
+            return False
+        agent = self._agent
+        if agent._steering_queue.has_items() or agent._follow_up_queue.has_items():
+            return False
+        save = getattr(agent.checkpointer, "save_host_wait", None)
+        if not (
+            save
+            and agent.thread_id
+            and agent._run_aware
+            and callable(getattr(agent.checkpointer, "resume_host_wait", None))
+        ):
+            raise RuntimeError("host wait requires durable checkpoint support")
+        if self._checkpoint_write_failed or not decision:
+            raise RuntimeError("invalid host wait or incomplete checkpoint")
+        check_tool_cycle(
+            [m for m in agent.state.messages if m.run_id == boundary.run_id]
+        )
+        self._accepting_input = False
+        self._accepting_cancel = False
+        try:
+            wait = await save(agent.thread_id, boundary.run_id, decision, agent._extra)
+            if not isinstance(wait, HostWait):
+                raise RuntimeError("host wait was not persisted")
+            self._host_wait = wait
+        except BaseException:
+            self._mark_checkpoint_write_failure()
+            raise
+        return True
+
+    async def _resume_host(self, request: ResumeExecutionRequest) -> None:
+        from cubeloop.agent.agent import _ensure_message_id
+        from cubeloop.providers.base import UserMessage
+
+        agent = self._agent
+        resume = getattr(agent.checkpointer, "resume_host_wait", None)
+        if not (resume and agent.thread_id and agent._run_aware):
+            raise RuntimeError("host resume requires durable checkpoint support")
+        agent._validate_hitl_bindings(request.run_id, caller="resume")
+        messages = []
+        for item in request.inputs:
+            message = item.to_message(request.run_id)
+            if not isinstance(message, UserMessage) or not item.input_id:
+                raise ValueError("host resume requires identified user-role inputs")
+            _ensure_message_id(message)
+            messages.append(message)
+        if not messages:
+            raise ValueError("host resume requires inputs")
+        async with agent._run_lock:
+            self._accepting_input = False
+            data: CheckpointData = await resume(
+                agent.thread_id,
+                request.run_id,
+                request.wait_version,
+                request.checkpoint_token,
+                messages,
+            )
+            agent._state._messages = data.messages
+            agent._extra.clear()
+            agent._extra.update(data.extra)
+            agent._checkpoint_loaded = True
+            self._checkpoint_write_failed = False
+            agent._state.active_run_id = request.run_id
+            agent._state.last_outcome = None
+            for item in request.inputs:
+                self._input_status[item.input_id] = "committed"
+                self._input_durability[item.input_id] = "checkpoint"
+            self._accepting_input = True
+            for item in request.inputs:
+                await self._publish(
+                    InputCommitted(input_id=item.input_id, durability="checkpoint"),
+                    terminal=False,
+                )
+            await agent._run_continuation()
+            outcome: RunOutcome = agent._state.last_outcome or "abandoned"
+            await agent._dispatch_outcome(outcome, request.run_id)
+            agent._state.active_run_id = None
+            await agent._emit_suspended_event(outcome)
+
     async def execute(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute one attempt and return settled lifecycle facts."""
         self._assert_idle()
@@ -336,6 +438,7 @@ class ExecutionSession:
         if self._resume_turn_context is not None:
             self._turn_contexts.append(self._resume_turn_context)
         self._pending_request = None
+        self._host_wait = None
         caught: BaseException | None = None
         try:
             if isinstance(request, PromptExecutionRequest):
@@ -352,6 +455,8 @@ class ExecutionSession:
                     answer=answer,
                     expected_run_id=request.run_id,
                 )
+            elif isinstance(request, ResumeExecutionRequest):
+                await self._resume_host(request)
             elif isinstance(request, ContinueExecutionRequest):
                 await self._agent._execute_continue(run_id=request.run_id)
             else:  # pragma: no cover - closed typed union
@@ -695,8 +800,8 @@ class ExecutionSession:
             error = ExecutionError(kind="execution", message=message)
 
         pending = None
-        pending_is_durable = False
-        if outcome == "suspended":
+        pending_is_durable = self._host_wait is not None
+        if outcome == "suspended" and self._host_wait is None:
             if (
                 self._agent.checkpointer is not None
                 and self._agent.thread_id is not None
@@ -719,6 +824,7 @@ class ExecutionSession:
             attempt_id=request.attempt_id,
             outcome=outcome,
             pending_request=pending if outcome == "suspended" else None,
+            host_wait=self._host_wait if outcome == "suspended" else None,
             error=error,
             checkpoint_committed=checkpoint_committed,
             history_consistent=history_consistent,
