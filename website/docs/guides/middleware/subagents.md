@@ -113,3 +113,13 @@ aborted while a subagent is running, the child agent is aborted as well.
 The parent model should send a self-contained `prompt` in the `subagent` tool
 call. Do not rely on the child seeing the parent's full hidden context. Include
 the goal, relevant facts, constraints, and desired output shape in the prompt.
+
+## Durable host execution
+
+Pass `host_execute` to `SubagentMiddleware` to run the existing tool through
+your host. The async callback receives the parent tool call ID, `SubagentRequest`
+and abort signal, and returns an `AgentToolResult`. It owns child construction,
+permissions, tracing, cancellation and delivery. Persist a separate thread and
+run per parent call before submitting work. When suspended, return only a
+pending receipt and deliver the final answer once through a durable parent input.
+Default ephemeral children reject inherited external job tools before submission.

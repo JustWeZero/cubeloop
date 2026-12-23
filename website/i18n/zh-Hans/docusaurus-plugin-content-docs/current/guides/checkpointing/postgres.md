@@ -212,6 +212,58 @@ def upgrade():
 
 包名更改不会改变持久化 schema：物理名称继续使用 `cubepi_*`，`EXPECTED_SCHEMA_VERSION` 保持 5。已有 0.13.6 数据库无需迁移。详见[迁移指南](../../migration/from-cubepi)。
 
+## 挂起运行，等待宿主事件
+
+为 `session.on_boundary` 设置异步回调。它会在整批工具执行完成后（包括人工审批后恢复的批次）或确认最终文本前运行。
+返回 `None` 继续执行，返回一组 `InputEnvelope` 元组注入就绪输入，返回非空的等待类型字符串释放 Worker。
+排队中的输入优先于挂起。下例的 `jobs` 是宿主的持久作业存储。
+
+```python
+from cubeloop import synthetic_user_message
+from cubeloop.session import ExecutionBoundary, InputEnvelope, ResumeExecutionRequest
+
+
+async def boundary(point: ExecutionBoundary) -> str | None:
+    if point.kind == "final" and await jobs.has_pending(point.run_id):
+        return "tool_jobs"
+    return None
+
+
+agent.session.on_boundary = boundary
+result = await agent.session.execute(prompt_request)
+if result.host_wait is not None:
+    await jobs.save_wait(result.run_id, result.attempt_id, result.host_wait)
+```
+
+等待落盘后，会话返回 `outcome="suspended"`、`checkpoint_committed=True` 和 `host_wait`，没有待回答的人工问题。
+请妥善保管凭证。宿主保存等待记录后，在释放 Worker 前再次核对待投递事件。
+若进程提前退出，可调用 `await cp.load_host_wait(thread_id, run_id)` 读取等待记录。
+在新 Worker 上使用相同线程、工具和 PostgreSQL 检查点重建 Agent，传入原运行和尝试标识，以及至少一个新事件。
+
+```python
+event = InputEnvelope(
+    input_id=event_id,
+    message=synthetic_user_message("Result available", source="tool_job"),
+    mode="steer",
+    source="tool_job",
+)
+agent.session.on_boundary = boundary
+result = await agent.session.execute(
+    ResumeExecutionRequest(
+        run_id, attempt_id, wait.wait_version, wait.checkpoint_token, (event,)
+    )
+)
+```
+
+检查点会在同一事务内核销等待凭证并写入输入。每个版本只能恢复一次。
+凭证过期、线程不符、事件重复或运行已结束时，尝试会在调用模型前失败。
+收到 `InputCommitted(durability="checkpoint")` 或核对到已持久化的 `input_id` 后再确认送达。
+Agent 仍在运行时使用 `session.submit_input(event)`。内部输入带有合成消息标记，没有真人 `steer_id`。
+
+目前仅 PostgreSQL 后端支持持久宿主等待，在 v5 的线程 extra 中保留 `__cubeloop_host_wait`。
+等待中的线程只能派给兼容 Worker，回退期间也要保持这一限制。
+宿主取消等待时可调用 `await cp.mark_run_complete(thread_id, run_id)` 关闭运行。
+
 ## 常见坑
 
 - **`CubeloopSchemaUninitialized`** —— 数据库为空或迁移未运行。

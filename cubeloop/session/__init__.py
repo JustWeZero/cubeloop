@@ -7,6 +7,9 @@ from cubeloop.session.events import (
 from cubeloop.session.input import InputEnvelope, InputReceipt
 from cubeloop.session.session import ExecutionSession
 from cubeloop.session.types import (
+    ExecutionBoundary,
+    HostWait,
+    ResumeExecutionRequest,
     ContinueExecutionRequest,
     DeliveryError,
     ExecutionBusy,
@@ -24,6 +27,9 @@ from cubeloop.session.turn_execution_context import (
 )
 
 __all__ = [
+    "ExecutionBoundary",
+    "HostWait",
+    "ResumeExecutionRequest",
     "ContinueExecutionRequest",
     "DeliveryError",
     "ExecutionBusy",

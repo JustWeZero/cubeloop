@@ -78,6 +78,9 @@ from cubeloop.providers.images import (
 )
 from cubeloop.types import JsonObject, JsonValue, StructuredObject, StructuredValue
 from cubeloop.session import (
+    ExecutionBoundary,
+    HostWait,
+    ResumeExecutionRequest,
     ContinueExecutionRequest,
     DeliveryError,
     ExecutionBusy,
@@ -112,6 +115,9 @@ __all__ = [
     "ContentFiltered",
     "EmptyCompletion",
     "EmptyCompletionError",
+    "ExecutionBoundary",
+    "HostWait",
+    "ResumeExecutionRequest",
     "ContinueExecutionRequest",
     "DeliveryError",
     "ContextLengthExceeded",

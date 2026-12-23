@@ -259,6 +259,65 @@ The package rename does not change the persistence schema: physical names stay
 `cubepi_*` and `EXPECTED_SCHEMA_VERSION` stays 5. Existing 0.13.6 databases need
 no migration. See the [migration guide](../../migration/from-cubepi).
 
+## Pause a run for a host event
+
+Set `session.on_boundary` to an async callback. It runs after a complete tool
+batch (including a batch resumed after human approval) or before accepting final
+text. Return `None` to continue, a tuple of `InputEnvelope` objects to inject
+ready inputs, or a nonempty wait kind to release the worker. Queued inputs take
+priority over waiting. In this example `jobs` is the host's durable job store.
+
+```python
+from cubeloop import synthetic_user_message
+from cubeloop.session import ExecutionBoundary, InputEnvelope, ResumeExecutionRequest
+
+
+async def boundary(point: ExecutionBoundary) -> str | None:
+    if point.kind == "final" and await jobs.has_pending(point.run_id):
+        return "tool_jobs"
+    return None
+
+
+agent.session.on_boundary = boundary
+result = await agent.session.execute(prompt_request)
+if result.host_wait is not None:
+    await jobs.save_wait(result.run_id, result.attempt_id, result.host_wait)
+```
+
+A committed wait yields `outcome="suspended"`, `checkpoint_committed=True`
+and a `host_wait` instead of a human question. Keep its token private.
+Save the wait and recheck pending events before releasing the worker.
+If the worker exits first, call `await cp.load_host_wait(thread_id, run_id)`.
+On a new worker, rebuild the agent with the same thread, tools and PostgreSQL
+checkpointer. Supply the original identifiers and at least one new event.
+
+```python
+event = InputEnvelope(
+    input_id=event_id,
+    message=synthetic_user_message("Result available", source="tool_job"),
+    mode="steer",
+    source="tool_job",
+)
+agent.session.on_boundary = boundary
+result = await agent.session.execute(
+    ResumeExecutionRequest(
+        run_id, attempt_id, wait.wait_version, wait.checkpoint_token, (event,)
+    )
+)
+```
+
+The checkpointer consumes the wait and appends the inputs atomically.
+Only one resume can succeed per version. A stale token, changed thread, duplicate
+event or closed run yields a failed attempt before any model call. Acknowledge
+delivery on `InputCommitted(durability="checkpoint")` or by matching the
+persisted `input_id`. While the agent runs, use `session.submit_input(event)`.
+Internal inputs carry the synthetic marker and no human `steer_id`.
+
+Only the PostgreSQL backend implements durable host waits. It reserves
+`__cubeloop_host_wait` in thread extra on schema v5. Route waiting threads
+only to compatible workers, including during rollback. A host that cancels
+a wait can close it with `await cp.mark_run_complete(thread_id, run_id)`.
+
 ## Common pitfalls
 
 - **`CubeloopSchemaUninitialized`** — Your DB is empty or your

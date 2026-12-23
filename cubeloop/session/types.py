@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 from typing import Literal, TypeAlias
 
 from cubeloop.hitl.types import HitlRequest
-from cubeloop.providers.base import Message
+from cubeloop.providers.base import AssistantMessage, Message, ToolResultMessage
+from cubeloop.session.input import InputEnvelope
 from cubeloop.types import StructuredValue
 
 ExecutionOutcome: TypeAlias = Literal[
@@ -36,8 +37,38 @@ class ContinueExecutionRequest:
     kind: Literal["continue"] = "continue"
 
 
+@dataclass(frozen=True)
+class ExecutionBoundary:
+    run_id: str
+    attempt_id: str
+    kind: Literal["tools", "final"]
+    message: AssistantMessage
+    tool_results: tuple[ToolResultMessage, ...]
+
+
+@dataclass(frozen=True)
+class HostWait:
+    kind: str
+    wait_version: int
+    checkpoint_token: str = field(repr=False)
+    boundary_seq: int
+
+
+@dataclass(frozen=True)
+class ResumeExecutionRequest:
+    run_id: str
+    attempt_id: str
+    wait_version: int
+    checkpoint_token: str = field(repr=False)
+    inputs: tuple[InputEnvelope, ...]
+    kind: Literal["resume"] = "resume"
+
+
 ExecutionRequest: TypeAlias = (
-    PromptExecutionRequest | RespondExecutionRequest | ContinueExecutionRequest
+    ResumeExecutionRequest
+    | PromptExecutionRequest
+    | RespondExecutionRequest
+    | ContinueExecutionRequest
 )
 
 
@@ -66,6 +97,7 @@ class ExecutionResult:
     checkpoint_committed: bool = False
     history_consistent: bool = True
     delivery_errors: tuple[DeliveryError, ...] = ()
+    host_wait: HostWait | None = None
 
 
 class ExecutionBusy(RuntimeError):

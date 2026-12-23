@@ -5,7 +5,7 @@ import contextlib
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol, cast
 
 from pydantic import BaseModel
@@ -100,6 +100,18 @@ class SubagentResult:
     error: str | None = None
 
 
+HostExecute = Callable[
+    [str, SubagentRequest, asyncio.Event | None], Awaitable[AgentToolResult]
+]
+
+
+async def _unsupported_job(*args: object, **kwargs: object) -> AgentToolResult:
+    return AgentToolResult(
+        content=[TextContent(text="External jobs require a durable subagent host.")],
+        is_error=True,
+    )
+
+
 class SubagentMiddleware(Middleware):
     """Inject a tool that delegates one task to an ephemeral child agent."""
 
@@ -114,6 +126,7 @@ class SubagentMiddleware(Middleware):
         event_mapper: EventMapper | None = None,
         event_handler: EventHandler | None = None,
         tracer: SubagentTracer | None = None,
+        host_execute: HostExecute | None = None,
     ) -> None:
         if "general-purpose" not in subagents:
             subagents = {
@@ -134,6 +147,7 @@ class SubagentMiddleware(Middleware):
         self._inherited_middleware = tuple(inherited_middleware)
         self._event_mapper = event_mapper
         self._event_handler = event_handler
+        self._host_execute = host_execute
         self._tracer = tracer
         self.tools: list[AgentTool[BaseModel]] = [self._make_tool()]
 
@@ -156,6 +170,8 @@ class SubagentMiddleware(Middleware):
             on_update: Callable[[StructuredValue], None] | None = None,
         ) -> AgentToolResult:
             del on_update
+            if self._host_execute is not None:
+                return await self._host_execute(tool_call_id, args, signal)
             try:
                 result = await self._run_subagent(tool_call_id, args, signal=signal)
             except Exception as exc:
@@ -210,6 +226,15 @@ class SubagentMiddleware(Middleware):
         middleware = _drop_checkpointed_hitl(
             [*self._inherited_middleware, *spec.middleware]
         )
+        # Job tools are bound to the submitting session. An ephemeral
+        # child must never inherit the parent's authority to submit or read.
+        tools = [
+            replace(tool, execute=_unsupported_job)
+            if tool.name
+            in {"start_tool_job", "read_tool_job", "yield_for_jobs", "cancel_tool_job"}
+            else tool
+            for tool in tools
+        ]
         child: Agent[BaseModel] = Agent(
             model=model,
             system_prompt=spec.system_prompt,

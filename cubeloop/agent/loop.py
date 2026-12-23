@@ -69,6 +69,7 @@ async def run_agent_loop(
         attempt_id=context.attempt_id,
         on_turn_context=context.on_turn_context,
         set_input_admission=context.set_input_admission,
+        suspend_at_boundary=context.suspend_at_boundary,
     )
 
     await emit_event(emit, AgentStartEvent())
@@ -136,6 +137,7 @@ async def run_agent_loop_continue(
         attempt_id=context.attempt_id,
         on_turn_context=context.on_turn_context,
         set_input_admission=context.set_input_admission,
+        suspend_at_boundary=context.suspend_at_boundary,
     )
 
     await emit_event(emit, AgentStartEvent())
@@ -360,6 +362,14 @@ async def _run_agent_loop_resume_body(  # pragma: no cover — E2E tested
     # Emit TurnEndEvent with the ACTUAL tool_results so listeners get the
     # right payload (codex BLOCKING: previous draft emitted []).
     await emit_event(emit, TurnEndEvent(message=last, tool_results=batch_tool_results))
+
+    if (
+        current_context.suspend_at_boundary
+        and await current_context.suspend_at_boundary(last, batch_tool_results)
+    ):
+        if set_outcome:
+            set_outcome("suspended")
+        return new_messages
 
     # Drain steering AFTER tool_results, BEFORE termination check — preserves
     # the Anthropic adjacency invariant (no user/system message wedged between
@@ -622,6 +632,14 @@ async def _run_loop_inner(
                         await emit_event(
                             emit, TurnEndEvent(message=message, tool_results=[])
                         )
+                        if (
+                            not any(isinstance(c, ToolCall) for c in message.content)
+                            and current_context.suspend_at_boundary
+                            and await current_context.suspend_at_boundary(message, [])
+                        ):
+                            if set_outcome:
+                                set_outcome("suspended")
+                            return
                         # Break inner while so outer while runs on_run_end before AgentEndEvent.
                         has_more_tool_calls = False
                         break
@@ -677,6 +695,14 @@ async def _run_loop_inner(
             await emit_event(
                 emit, TurnEndEvent(message=message, tool_results=tool_results)
             )
+
+            if (
+                current_context.suspend_at_boundary
+                and await current_context.suspend_at_boundary(message, tool_results)
+            ):
+                if set_outcome:
+                    set_outcome("suspended")
+                return
 
             if should_stop_after_turn:
                 stop_ctx = ShouldStopAfterTurnContext(
